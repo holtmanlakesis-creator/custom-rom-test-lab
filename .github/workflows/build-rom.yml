@@ -1,0 +1,93 @@
+name: QuinoneOS Cloud ROM Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsi_url:
+        description: 'Direct URL to base ARM64 GSI (.img.xz or .img)'
+        required: true
+        default: 'https://github.com'
+      os_name:
+        description: 'Custom OS Name for build.prop'
+        required: true
+        default: 'QuinoneOS 1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-system-img:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout QuinoneOS Repo
+        uses: actions/checkout@v4
+
+      - name: Install Linux Image & SELinux Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xz-utils android-sdk-libsparse-utils e2fsprogs attr wget
+
+      - name: Download Base ARM64 GSI on GitHub Servers
+        run: |
+          mkdir -p work/mnt
+          wget -O work/base_gsi.download "${{ github.event.inputs.gsi_url }}"
+          if file work/base_gsi.download | grep -q "XZ compressed"; then
+            xz -d -c work/base_gsi.download > work/raw.img
+          else
+            simg2img work/base_gsi.download work/raw.img 2>/dev/null || mv work/base_gsi.download work/raw.img
+          fi
+          rm -f work/base_gsi.download
+
+      - name: Expand Image & Mount with Real Root + SELinux
+        run: |
+          e2fsck -yf work/raw.img || true
+          resize2fs work/raw.img +256M
+          sudo mount -o loop,rw work/raw.img work/mnt
+
+      - name: Inject Custom APKs & Preserve SELinux Contexts
+        run: |
+          # Detect whether root is / or /system
+          if [ -d "work/mnt/system/priv-app" ]; then
+            SYS_DIR="work/mnt/system"
+          else
+            SYS_DIR="work/mnt"
+          fi
+
+          # Grab valid SELinux context from an existing system APK
+          REF_APK=$(find "$SYS_DIR/priv-app" -name "*.apk" | head -n 1)
+          SE_CONTEXT=$(sudo getfattr -n security.selinux --only-values "$REF_APK" 2>/dev/null || echo "u:object_r:system_file:s0")
+          echo "Using SELinux context: $SE_CONTEXT"
+
+          # Copy custom priv-apps with proper root ownership, permissions, and SELinux labels
+          if [ -d "apks/priv-app" ]; then
+            for app_dir in apks/priv-app/*; do
+              [ -d "$app_dir" ] || continue
+              app_name=$(basename "$app_dir")
+              sudo mkdir -p "$SYS_DIR/priv-app/$app_name"
+              sudo cp "$app_dir"/*.apk "$SYS_DIR/priv-app/$app_name/"
+              sudo chown -R root:root "$SYS_DIR/priv-app/$app_name"
+              sudo chmod 755 "$SYS_DIR/priv-app/$app_name"
+              sudo chmod 644 "$SYS_DIR/priv-app/$app_name"/*.apk
+              sudo chcon -R "$SE_CONTEXT" "$SYS_DIR/priv-app/$app_name" || true
+            done
+          fi
+
+          # Brand build.prop safely
+          if [ -f "$SYS_DIR/build.prop" ]; then
+            sudo sed -i "s/^ro.build.display.id=.*/ro.build.display.id=${{ github.event.inputs.os_name }}/" "$SYS_DIR/build.prop"
+          fi
+
+      - name: Unmount, Verify & Package Final system.img
+        run: |
+          sudo umount work/mnt
+          e2fsck -yf work/raw.img || true
+          xz -T0 -6 work/raw.img
+          mv work/raw.img.xz QuinoneOS-arm64-system.img.xz
+
+      - name: Publish Finished OS to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: "QuinoneOS Build #${{ github.run_number }}"
+          files: QuinoneOS-arm64-system.img.xz
